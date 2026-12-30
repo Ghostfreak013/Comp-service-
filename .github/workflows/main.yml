@@ -1,0 +1,106 @@
+name: Build Compressor Monitor APK
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Auto-extract uploaded ZIP if present
+        run: |
+          ZIP_FILE=$(ls -t compressor_service_monitor_android*.zip 2>/dev/null | head -n 1 || true)
+          if [ -n "$ZIP_FILE" ]; then
+            echo "Extracting $ZIP_FILE..."
+            unzip -o "$ZIP_FILE" -d .
+          fi
+
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Install dependencies & add Android platform
+        run: |
+          npm install
+          rm -rf android
+          npx cap add android
+          npx cap sync android
+
+      - name: Copy launcher icons
+        run: |
+          if [ -d "res-icons" ]; then
+            for dir in res-icons/mipmap-*; do
+              base=$(basename "$dir")
+              mkdir -p "android/app/src/main/res/$base"
+              cp -f "$dir/"*.png "android/app/src/main/res/$base/"
+            done
+          fi
+
+      - name: Ensure release keystore & configure signing + version
+        run: |
+          if [ ! -f "release-keystore.jks" ]; then
+            keytool -genkeypair -v -keystore release-keystore.jks -alias compressormonitor \
+              -keyalg RSA -keysize 2048 -validity 10000 \
+              -storepass compressor2026 -keypass compressor2026 \
+              -dname "CN=Compressor Monitor, OU=Utility, O=Pioneer, L=Uttarakhand, S=UK, C=IN"
+          fi
+          cp -f release-keystore.jks android/app/release-keystore.jks
+
+          python3 - << 'PY'
+          import re
+          p = "android/app/build.gradle"
+          s = open(p).read()
+          s = re.sub(r'versionCode\s+\d+', 'versionCode 1', s)
+          s = re.sub(r'versionName\s+"[^"]+"', 'versionName "1.0.0"', s)
+          signing_block = """signingConfigs {
+                  release {
+                      storeFile file("release-keystore.jks")
+                      storePassword "compressor2026"
+                      keyAlias "compressormonitor"
+                      keyPassword "compressor2026"
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release"""
+          if "signingConfigs" not in s:
+              s = re.sub(r'buildTypes\s*\{\s*release\s*\{', signing_block, s, count=1)
+          open(p, "w").write(s)
+          PY
+
+      - name: Build Signed Release APK
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease
+          cp app/build/outputs/apk/release/app-release.apk ../CompressorMonitor-v1.0.0-release.apk
+
+      - name: Upload APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CompressorMonitor-v1.0.0-release-apk
+          path: CompressorMonitor-v1.0.0-release.apk
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: Compressor Service Monitor v1.0.0
+          files: CompressorMonitor-v1.0.0-release.apk
+          generate_release_notes: true
